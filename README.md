@@ -12,11 +12,11 @@ Intended for the free OpenCode models such as:
 ## Requirements
 
 - [Oh My Pi (OMP)](https://omp.dev) coding agent
-- [OpenCode](https://opencode.ai) installed and on PATH:
+- [OpenCode](https://opencode.ai) 2.x installed and on PATH (the 1.x server API is not supported):
 
 ```bash
 opencode --version
-opencode models opencode   # verify free models are listed
+opencode models            # verify free `opencode/…` models are listed
 ```
 
 ## Install
@@ -56,16 +56,16 @@ OPENCODE_OMP_MODELS="opencode/deepseek-v4-flash-free,opencode/big-pickle" omp
 
 ## How it works
 
-On the first model turn the extension starts a persistent `opencode serve` subprocess in a locked-down temp directory. OpenCode's tools are denied at execution (not removed from the request): `bash` and `read` carry a narrow allow rule — only the no-op `true` runs, and only the agent's own instruction file is readable — because OpenCode's Zen free tier rejects any request whose tools array lacks them ([anomalyco/opencode#49723](https://github.com/anomalyco/opencode/issues/49723)). The server is reused across turns and shut down when the OMP session ends.
+On the first model turn the extension starts a persistent `opencode serve` subprocess in a locked-down temp directory, protected by a random password. OpenCode's tools are denied at execution (not removed from the request): `shell` and `read` carry a narrow allow rule — only the no-op `true` runs, and only the agent's own instruction file is readable — because OpenCode's Zen free tier rejects any request whose tools array lacks them ([anomalyco/opencode#49723](https://github.com/anomalyco/opencode/issues/49723)). The server is reused across turns and shut down when the OMP session ends.
 
 For each turn:
 
 1. Serializes the OMP conversation context (system prompt, tools, message history) into a plain-text bridge prompt.
-2. Opens an SSE connection to `opencode serve`'s `/event` stream.
-3. Creates a new OpenCode session and sends the prompt via `POST /session/:id/prompt_async`.
-4. Streams `message.part.delta` and `message.part.updated` SSE events back to OMP as incremental `text_delta` events. User-message deltas are filtered by role; deltas that arrive before role confirmation are buffered and flushed when the `message.updated` event arrives.
+2. Creates a new OpenCode session for the bridge agent and the chosen model (`POST /api/session`).
+3. Subscribes to the server's `/api/event` stream, then sends the prompt (`POST /api/session/:id/prompt`).
+4. Streams that session's `session.text.delta` and `session.reasoning.delta` events back to OMP; the matching `*.ended` events fill in anything the deltas missed.
 5. Converts `<omp_tool_call>{...}</omp_tool_call>` markers in the response into real OMP tool calls.
-6. Deletes the OpenCode session when the turn completes.
+6. Ends the turn when the execution succeeds. A failed or interrupted execution, a retry only the user can clear (free or budget limit), a retry more than a minute away, or a closed event stream ends it with an error. Then the OpenCode session is interrupted if still running, and deleted.
 
 File access and edits stay under OMP's normal tool pipeline; OpenCode cannot touch your filesystem.
 
