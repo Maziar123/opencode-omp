@@ -4,7 +4,7 @@
  *
  * Handles:
  *   models opencode  — model discovery
- *   serve --port=N   — minimal HTTP server for the SSE bridge
+ *   serve --port=N   — the part of the 2.x HTTP API the bridge calls
  *
  * IMPORTANT: `FAKE_OC_MODE` is read per-request inside `buildSseBody()`, NOT
  * captured at server startup. The smoke test kills the singleton server between
@@ -12,20 +12,18 @@
  *
  * Modes
  * ─────
- * prose     Role filter, buffering path, dual shapes, snapshot diff.
+ * prose     Another session's events are ignored; the fragment's final text
+ *           completes what the deltas left out.
  * toolcall  Gating buffer detects '<', no tool context, tool-only output.
- * mixed     Tool-capable turn with pre-confirmation reasoning delta:
- *             1. reasoning delta arrives BEFORE assistant message.updated
- *                → must be buffered in pendingReasoningDeltas, not dropped.
- *             2. message.updated flushes it through thinking_*.
- *             3. second reasoning delta via snapshot diff (no delta field).
- *             4. text preamble + tool call buffered by hasTool=true.
- *             5. No text_delta events must appear.
- * error     opencode's shape for a failed turn: session.error, then idle.
- * retry     A free-tier refusal: a retry status carrying an action, then the
- *           stream stays open, as opencode waits for the limit to reset.
+ * mixed     Tool-capable turn: reasoning through thinking_*, the final
+ *           reasoning text completes the delta, no text_delta at all.
+ * error     session.execution.failed ends the turn with its message.
+ * retry     A backoff retry, then a free-tier limit; the stream stays open,
+ *           as opencode waits to retry.
+ * longwait  A rate-limit retry an hour away.
+ * cutoff    The event stream closes before the turn ends.
  *
- * FAKE_OC_CALLS, when set, names a file that gets one line per abort/delete
+ * FAKE_OC_CALLS, when set, names a file that gets one line per interrupt/delete
  * request, so a test can see how the bridge released the session.
  */
 
@@ -40,118 +38,90 @@ if (args[0] === "models") {
   process.exit(0);
 }
 
-// ── HTTP serve ────────────────────────────────────────────────────────────────
+// ── HTTP serve (opencode 2.x API) ─────────────────────────────────────────────
 if (args[0] === "serve") {
   const portArg = args.find((a) => a.startsWith("--port=")) ?? "--port=49000";
   const port = parseInt(portArg.slice("--port=".length), 10);
 
   const SESSION_ID = "test-session";
-  const USER_MSG_ID = "user-msg-1";
   const ASST_MSG_ID = "asst-msg-1";
-  const ASST_PART_ID = "p-a-1";    // text part
-  const ASST_REASON_ID = "p-r-1";  // reasoning part
-
-  // Smoke-test probe: the prompt_async body and the generated agent config.
-  // The Zen free tier rejects requests that drop bash/read (#49723), so the
-  // smoke test asserts this extension keeps bash/read advertised.
-  const fixturesFile = process.env.FAKE_OC_FIXTURES;
-  const promptBodies: unknown[] = [];
-
-  function sseEvent(type: string, properties: unknown): string {
-    return `data: ${JSON.stringify({ type, properties })}\n\n`;
+  const password = process.env.OPENCODE_PASSWORD;
+  if (!password) {
+    console.error("fake opencode serve: OPENCODE_PASSWORD is not set");
+    process.exit(1);
   }
+  const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+
+  // Smoke-test probe: the session and prompt bodies and the generated agent config.
+  // The Zen free tier rejects requests that drop bash/read (#49723), so the
+  // smoke test asserts this extension keeps both tools advertised.
+  const fixturesFile = process.env.FAKE_OC_FIXTURES;
+  let sessionBody: unknown;
+
+  function sseEvent(type: string, data: unknown): string {
+    return `data: ${JSON.stringify({ id: "evt", type, data })}\n\n`;
+  }
+  const own = (type: string, data: Record<string, unknown> = {}) => sseEvent(type, { sessionID: SESSION_ID, ...data });
+  const other = (type: string, data: Record<string, unknown> = {}) => sseEvent(type, { sessionID: "other-session", ...data });
+  const text = (type: "delta" | "ended", value: string, ordinal = 0) =>
+    own(`session.text.${type}`, { assistantMessageID: ASST_MSG_ID, ordinal, [type === "delta" ? "delta" : "text"]: value });
+  const reasoning = (type: "delta" | "ended", value: string) =>
+    own(`session.reasoning.${type}`, { assistantMessageID: ASST_MSG_ID, ordinal: 0, [type === "delta" ? "delta" : "text"]: value });
+  const retry = (type: string, message: string, waitMs: number) =>
+    own("session.retry.scheduled", { assistantMessageID: ASST_MSG_ID, attempt: 2, at: Date.now() + waitMs, error: { type, message } });
+  const succeeded = () => own("session.execution.succeeded");
 
   function buildSseBody(): string {
     const mode = process.env.FAKE_OC_MODE ?? "prose";
+    const connected = sseEvent("server.connected", { stream: "s" }) + ": heartbeat\n\n";
 
-    // ── prose ─────────────────────────────────────────────────────────────────
     if (mode === "prose") {
-      return [
-        sseEvent("message.updated", { info: { id: USER_MSG_ID, role: "user", sessionID: SESSION_ID } }),
-        sseEvent("message.part.delta", { sessionID: SESSION_ID, messageID: USER_MSG_ID, partID: "p-u-1", field: "text", delta: "DECOY FLAT DELTA" }),
-        sseEvent("message.part.updated", { part: { id: "p-u-1", type: "text", sessionID: SESSION_ID, messageID: USER_MSG_ID, text: "DECOY UPDATED DELTA" }, delta: "DECOY UPDATED DELTA" }),
-        // "Hello" arrives BEFORE message.updated → pendingDeltas (buffering path).
-        sseEvent("message.part.delta", { sessionID: SESSION_ID, messageID: ASST_MSG_ID, partID: ASST_PART_ID, field: "text", delta: "Hello" }),
-        sseEvent("message.updated", { info: { id: ASST_MSG_ID, role: "assistant", sessionID: SESSION_ID } }),
-        // ", world" via updated-shape WITH delta.
-        sseEvent("message.part.updated", { part: { id: ASST_PART_ID, type: "text", sessionID: SESSION_ID, messageID: ASST_MSG_ID, text: "Hello, world" }, delta: ", world" }),
-        // "!" via snapshot-only (no delta → text.slice(prev)).
-        sseEvent("message.part.updated", { part: { id: ASST_PART_ID, type: "text", sessionID: SESSION_ID, messageID: ASST_MSG_ID, text: "Hello, world!" } }),
-        sseEvent("session.idle", { sessionID: SESSION_ID }),
+      return connected + [
+        other("session.text.delta", { assistantMessageID: "x", ordinal: 0, delta: "DECOY DELTA" }),
+        other("session.execution.failed", { error: { type: "unknown", message: "DECOY FAILURE" } }),
+        text("delta", "Hello"),
+        text("delta", ", world"),
+        // "!" arrives only in the fragment's final text.
+        text("ended", "Hello, world!"),
+        succeeded(),
       ].join("");
     }
 
-    // ── error ─────────────────────────────────────────────────────────────────
     if (mode === "error") {
-      return [
-        sseEvent("session.status", { sessionID: SESSION_ID, status: { type: "busy" } }),
-        sseEvent("session.error", { sessionID: SESSION_ID, error: { name: "UnknownError", data: { message: "Model not found: opencode/no-such-model" } } }),
-        sseEvent("session.status", { sessionID: SESSION_ID, status: { type: "idle" } }),
-        sseEvent("session.idle", { sessionID: SESSION_ID }),
+      return connected + [
+        own("session.execution.started"),
+        own("session.execution.failed", { error: { type: "unknown", message: "Model not found: opencode/no-such-model" } }),
       ].join("");
     }
 
-    // ── retry ─────────────────────────────────────────────────────────────────
-    // The retry of another session must not end this turn.
+    // A backoff retry of this turn and another session's limit must not end it; its own limit does.
     if (mode === "retry") {
-      const action = { reason: "free_tier_limit", provider: "opencode", title: "Free limit reached", label: "subscribe", link: "https://opencode.ai/go" };
-      return [
-        sseEvent("session.status", { sessionID: SESSION_ID, status: { type: "busy" } }),
-        sseEvent("session.status", { sessionID: "other-session", status: { type: "retry", attempt: 1, message: "not this turn", action } }),
-        sseEvent("session.status", { sessionID: SESSION_ID, status: { type: "retry", attempt: 1, message: "Free usage exceeded, subscribe to Go", action, next: Date.now() + 14 * 3_600_000 } }),
+      return connected + [
+        other("session.retry.scheduled", { at: Date.now(), error: { type: "provider.free-limit", message: "not this turn" } }),
+        retry("provider.rate-limit", "slow down", 2_000),
+        retry("provider.free-limit", "Free usage limit reached.", 2_000),
       ].join("");
     }
 
-    // ── toolcall ──────────────────────────────────────────────────────────────
+    if (mode === "longwait") return connected + retry("provider.rate-limit", "Rate limit exceeded", 3_600_000);
+
+    if (mode === "cutoff") return connected + text("delta", "half a rep");
+
     if (mode === "toolcall") {
-      return [
-        sseEvent("message.updated", { info: { id: USER_MSG_ID, role: "user", sessionID: SESSION_ID } }),
-        sseEvent("message.part.delta", { sessionID: SESSION_ID, messageID: USER_MSG_ID, partID: "p-u-1", field: "text", delta: "DECOY TOOL DELTA" }),
-        // Tool-call delta BEFORE assistant message.updated → gating via pendingDeltas.
-        sseEvent("message.part.delta", { sessionID: SESSION_ID, messageID: ASST_MSG_ID, partID: ASST_PART_ID, field: "text", delta: '<omp_tool_call>{"name":"bash","arguments":{"command":"echo hi"}}</omp_tool_call>' }),
-        sseEvent("message.updated", { info: { id: ASST_MSG_ID, role: "assistant", sessionID: SESSION_ID } }),
-        sseEvent("session.idle", { sessionID: SESSION_ID }),
+      return connected + [
+        text("delta", '<omp_tool_call>{"name":"bash","arguments":{"command":"echo hi"}}</omp_tool_call>'),
+        succeeded(),
       ].join("");
     }
 
-    // ── mixed (hasTool=true: buffer text, route reasoning, emit only tool call) ─
-    //
-    // Key ordering for coverage:
-    //   • reasoning delta BEFORE assistant message.updated → pendingReasoningDeltas
-    //   • message.updated flushes pending reasoning
-    //   • second reasoning delta via snapshot diff (updated-shape, no delta field)
-    //   • text preamble + tool call both buffered (hasTool=true)
-    //
-    // Smoke assertions:
-    //   no text_delta, thinking_start fires, both reasoning pieces appear in
-    //   thinking_delta, thinking_end fires, toolcall_end(read), done(toolUse).
-    return [
-      sseEvent("message.updated", { info: { id: USER_MSG_ID, role: "user", sessionID: SESSION_ID } }),
-      sseEvent("message.part.delta", { sessionID: SESSION_ID, messageID: USER_MSG_ID, partID: "p-u-1", field: "text", delta: "DECOY MIXED DELTA" }),
-
-      // ── First reasoning delta BEFORE assistant confirmed ───────────────────
-      // Must go into pendingReasoningDeltas, not be dropped.
-      sseEvent("message.part.delta", {
-        sessionID: SESSION_ID, messageID: ASST_MSG_ID,
-        partID: ASST_REASON_ID, field: "reasoning",
-        delta: "The user wants to explore the repo.",
-      }),
-
-      // Confirm assistant → flushPending emits the buffered reasoning delta.
-      sseEvent("message.updated", { info: { id: ASST_MSG_ID, role: "assistant", sessionID: SESSION_ID } }),
-
-      // Second reasoning delta via snapshot diff (no delta field).
-      sseEvent("message.part.updated", {
-        part: { id: ASST_REASON_ID, type: "reasoning", sessionID: SESSION_ID, messageID: ASST_MSG_ID,
-                text: "The user wants to explore the repo. I should read it." },
-        // no delta — derived as text.slice(prev.length) = " I should read it."
-      }),
-
-      // Text preamble + tool call — both buffered because hasTool=true.
-      sseEvent("message.part.delta", { sessionID: SESSION_ID, messageID: ASST_MSG_ID, partID: ASST_PART_ID, field: "text", delta: "Let me read the directory." }),
-      sseEvent("message.part.delta", { sessionID: SESSION_ID, messageID: ASST_MSG_ID, partID: ASST_PART_ID, field: "text", delta: '\n<omp_tool_call>{"name":"read","arguments":{"i":"explore","path":"."}}</omp_tool_call>' }),
-
-      sseEvent("session.idle", { sessionID: SESSION_ID }),
+    // mixed (hasTool=true: buffer text, route reasoning, emit only the tool call)
+    return connected + [
+      reasoning("delta", "The user wants to explore the repo."),
+      // The rest of the reasoning arrives only in the fragment's final text.
+      reasoning("ended", "The user wants to explore the repo. I should read it."),
+      text("delta", "Let me read the directory."),
+      text("delta", '\n<omp_tool_call>{"name":"read","arguments":{"i":"explore","path":"."}}</omp_tool_call>'),
+      succeeded(),
     ].join("");
   }
 
@@ -163,30 +133,35 @@ if (args[0] === "serve") {
     port,
     idleTimeout: 0,
     async fetch(req) {
-      const url = new URL(req.url);
-      const path = url.pathname;
-      if (req.method === "POST" && path === "/session") return Response.json({ id: SESSION_ID });
-      if (req.method === "GET" && path === "/event") {
+      const path = new URL(req.url).pathname;
+      if (req.headers.get("authorization") !== authorization) return new Response("unauthorized", { status: 401 });
+      if (req.method === "POST" && path === "/api/session") {
+        sessionBody = await req.json().catch(() => undefined);
+        return Response.json({ data: { id: SESSION_ID } });
+      }
+      if (req.method === "GET" && path === "/api/event") {
         const body = buildSseBody();
         const headers = { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };
-        if (process.env.FAKE_OC_MODE !== "retry") return new Response(body, { headers });
+        if (process.env.FAKE_OC_MODE !== "retry" && process.env.FAKE_OC_MODE !== "longwait") {
+          return new Response(body, { headers });
+        }
         // Like opencode, keep the stream open while the session waits to retry.
         const open = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(body)); } });
         return new Response(open, { headers });
       }
-      if (req.method === "POST" && path === `/session/${SESSION_ID}/prompt_async`) {
-        promptBodies.push(await req.json().catch(() => undefined));
+      if (req.method === "POST" && path === `/api/session/${SESSION_ID}/prompt`) {
+        const prompt = await req.json().catch(() => undefined);
         if (fixturesFile) {
           const agentFile = await Bun.file(".opencode/agents/omp-model.md").text().catch(() => "");
-          await Bun.write(fixturesFile, JSON.stringify({ prompts: promptBodies, agentFile }));
+          await Bun.write(fixturesFile, JSON.stringify({ session: sessionBody, prompt, agentFile }));
         }
-        return new Response(null, { status: 204 });
+        return Response.json({ data: { id: "msg-1" } });
       }
-      if (req.method === "POST" && path === `/session/${SESSION_ID}/abort`) { record("abort"); return Response.json(true); }
-      if (req.method === "DELETE" && path === `/session/${SESSION_ID}`) { record("delete"); return new Response(null, { status: 200 }); }
+      if (req.method === "POST" && path === `/api/session/${SESSION_ID}/interrupt`) { record("interrupt"); return Response.json({}); }
+      if (req.method === "DELETE" && path === `/api/session/${SESSION_ID}`) { record("delete"); return new Response(null, { status: 204 }); }
       return new Response("not found", { status: 404 });
     },
   });
 
-  console.log(`listening on http://127.0.0.1:${port}`);
+  console.log(`server listening on http://127.0.0.1:${port}`);
 }
