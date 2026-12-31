@@ -4,7 +4,7 @@ import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -85,6 +85,13 @@ interface OcEventData {
   at?: number;
   reason?: string;
   error?: { type?: string; message?: string };
+  /** `session.tool.*`: the call's id; `input.started` carries its name, `called` its parsed input. */
+  id?: string;
+  name?: string;
+  input?: unknown;
+  /** `permission.asked`: what is asked (`id` is the request's), and the tool call that asks. */
+  action?: string;
+  source?: { id?: string };
 }
 
 interface OcEvent {
@@ -188,9 +195,9 @@ async function discoverModels(): Promise<{
     return { models: [...new Set(configured)], time: Date.now(), error: undefined };
   }
   try {
-    // opencode 2.x `models` takes no provider argument and rejects one; the stdout filter below keeps the
-    // `opencode/` lines on 1.x and 2.x alike.
-    const result = await runCapture(["models"]);
+    // `models` takes no provider argument; the stdout filter below keeps the `opencode/` lines.
+    // Without --standalone it starts opencode's background service, which outlives OMP.
+    const result = await runCapture(["models", "--standalone"]);
     if (result.code !== 0) {
       throw new Error(result.stderr.trim() || `opencode models exited with code ${result.code}`);
     }
@@ -252,25 +259,33 @@ async function refreshModels(
 // (anomalyco/opencode#49723): a flat `deny` — and the request-level
 // `tools: { bash: false }` map this extension used to send — remove the tool
 // from the outgoing request entirely (opencode's Permission.disabled() hides a
-// tool when its last matching rule is pattern `*` with action `deny`). A
-// pattern map keeps the tool advertised while denying execution: only the
-// no-op `true` runs, and only this agent's own file is readable.
+// tool when its last matching rule is pattern `*` with action `deny`).
+// `ask` keeps both advertised and holds a call until the bridge has handed it
+// to OMP and stopped the session; a denial would go back to the model in
+// another request.
 const AGENT_INSTRUCTIONS = `---
-description: Text-only OMP bridge agent. OpenCode tools are execution-denied; OMP tool calls are emitted as text markers.
+description: Text-only OMP bridge agent. OpenCode tools never run; OMP tool calls are emitted as text markers.
 mode: primary
 permissions:
   - { action: "*", resource: "*", effect: deny }
-  - { action: shell, resource: "true", effect: allow }
-  - { action: read, resource: ".opencode/agents/${AGENT_ID}.md", effect: allow }
+  - { action: shell, resource: "*", effect: ask }
+  - { action: read, resource: "*", effect: ask }
+  - { action: external_directory, resource: "*", effect: ask }
 ---
 You are the OpenCode side of an OMP coding agent bridge. OpenCode tools are disabled. Reply in plain text, or emit <omp_tool_call>{"name":"...","arguments":{...}}</omp_tool_call> exactly when the prompt asks you to request an OMP tool.
 `;
+
+// Without this policy, an "Allow always" the user once saved in opencode answers an `ask`, and the tool runs.
+const SERVER_CONFIG = JSON.stringify({
+  policies: [{ action: "experimental.tool.auto", resource: "*", effect: "deny" }],
+});
 
 async function ensureAgentDir(): Promise<string> {
   if (ocAgentDir) return ocAgentDir;
   const dir = await mkdtemp(join(tmpdir(), "opencode-omp-"));
   await mkdir(join(dir, ".opencode", "agents"), { recursive: true });
   await writeFile(join(dir, ".opencode", "agents", `${AGENT_ID}.md`), AGENT_INSTRUCTIONS, "utf8");
+  await writeFile(join(dir, ".opencode", "opencode.json"), SERVER_CONFIG, "utf8");
   ocAgentDir = dir;
   return dir;
 }
@@ -429,7 +444,36 @@ OUTPUT RULES — follow exactly:
   return sections.join("\n\n---\n\n");
 }
 
-function parseToolCalls(text: string): Array<{ name: string; arguments: Record<string, unknown> }> {
+interface OmpToolCall {
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+/**
+ * The OMP call that a call to one of opencode's own tools stands for. Models pick the advertised `read` and
+ * `shell` although the prompt says not to; opencode never runs them, so the bridge hands the call to OMP instead.
+ * opencode tells the model that `serverDir` is the working directory, so paths inside it are relative to OMP's.
+ */
+function ompCallFor(name: string | undefined, input: unknown, serverDir: string): OmpToolCall | undefined {
+  if (input === null || typeof input !== "object") return undefined;
+  const local = (path: string): string => {
+    const inside = relative(serverDir, path);
+    return isAbsolute(path) && inside !== ".." && !inside.startsWith("../") ? inside || "." : path;
+  };
+  if (name === "read" && "path" in input && typeof input.path === "string") {
+    return { name: "read", arguments: { ...input, path: local(input.path) } };
+  }
+  if (name === "shell" && "command" in input && typeof input.command === "string") {
+    const workdir = "workdir" in input && typeof input.workdir === "string" ? local(input.workdir) : ".";
+    const command = workdir === "." ? input.command : `cd '${workdir.replaceAll("'", "'\\''")}' && ${input.command}`;
+    // opencode counts milliseconds, OMP seconds.
+    const timeout = "timeout" in input && typeof input.timeout === "number" ? { timeout: Math.ceil(input.timeout / 1000) } : {};
+    return { name: "bash", arguments: { command, ...timeout } };
+  }
+  return undefined;
+}
+
+function parseToolCalls(text: string): OmpToolCall[] {
   const trimmed = text.trim();
   const tagRegex = /<omp_tool_call>([\s\S]*?)<\/omp_tool_call>/g;
   const matches = [...trimmed.matchAll(tagRegex)];
@@ -437,7 +481,7 @@ function parseToolCalls(text: string): Array<{ name: string; arguments: Record<s
   return parseToolCallJson(trimmed);
 }
 
-function parseToolCallJson(raw: string): Array<{ name: string; arguments: Record<string, unknown> }> {
+function parseToolCallJson(raw: string): OmpToolCall[] {
   let value: unknown;
   try { value = JSON.parse(raw.trim()); } catch { return []; }
 
@@ -447,7 +491,7 @@ function parseToolCallJson(raw: string): Array<{ name: string; arguments: Record
       ? value.tool_calls
       : [value];
 
-  const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+  const calls: OmpToolCall[] = [];
   for (const candidate of candidates) {
     if (candidate === null || typeof candidate !== "object") continue;
     let name: string | undefined;
@@ -521,6 +565,9 @@ function streamOpenCode(
 
     const textByFragment = new Map<string, string>();
     const reasoningByFragment = new Map<string, string>();
+    const nativeNames = new Map<string, string>();
+    const nativeCalls = new Map<string, OmpToolCall>();
+    let handedOver = false;
 
     const handleReasoningDelta = (delta: string): void => {
       if (!delta) return;
@@ -626,7 +673,7 @@ function streamOpenCode(
       const dec = new TextDecoder();
       let sseRemainder = "";
 
-      while (!turnEnded) {
+      while (!turnEnded && !handedOver) {
         if (options?.signal?.aborted) throw new Error("Request was aborted");
 
         const { done: rdDone, value } = await sseReader.read();
@@ -645,6 +692,25 @@ function streamOpenCode(
             advance(textByFragment, data, handleTextDelta);
           } else if (type === "session.reasoning.delta" || type === "session.reasoning.ended") {
             advance(reasoningByFragment, data, handleReasoningDelta);
+          } else if (type === "session.tool.input.started") {
+            if (data.id && data.name) nativeNames.set(data.id, data.name);
+          } else if (type === "session.tool.called") {
+            const call = data.id ? ompCallFor(nativeNames.get(data.id), data.input, server.dir) : undefined;
+            if (call && context.tools?.some((tool) => tool.name === call.name)) nativeCalls.set(data.id!, call);
+          } else if (type === "permission.asked") {
+            // A call OMP takes over stays pending until the session is interrupted. The model hears about any other;
+            // without a message, opencode would end the turn as if the user had stopped it.
+            if (nativeCalls.has(data.source?.id ?? "")) continue;
+            const replied = await fetch(`${server.url}/api/session/${sessionId}/permission/${data.id}/reply`, {
+              method: "POST",
+              headers: server.headers,
+              body: JSON.stringify({ decision: "reject", message: `Permission denied: ${data.action}` }),
+            });
+            if (!replied.ok) throw new Error(`permission reply failed: ${replied.status} ${await replied.text()}`);
+          } else if (type === "session.step.streamed" && nativeCalls.size > 0) {
+            // The model's step is complete, and its calls wait for an approval that never comes.
+            handedOver = true;
+            break;
           } else if (type === "session.execution.succeeded") {
             turnEnded = true;
             break;
@@ -676,7 +742,8 @@ function streamOpenCode(
         stream.push({ type: "thinking_end", contentIndex: reasoningContentIndex, content: block.thinking, partial: output });
       }
 
-      const toolCalls = parseToolCalls(accumulatedText);
+      const markerCalls = parseToolCalls(accumulatedText);
+      const toolCalls = markerCalls.length > 0 ? markerCalls : [...nativeCalls.values()];
       if (toolCalls.length > 0) {
         if (st.textMode === "streaming") {
           stream.push({ type: "text_end", contentIndex: st.textContentIndex, content: accumulatedText, partial: output });

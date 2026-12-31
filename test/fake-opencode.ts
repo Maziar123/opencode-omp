@@ -22,9 +22,13 @@
  *           as opencode waits to retry.
  * longwait  A rate-limit retry an hour away.
  * cutoff    The event stream closes before the turn ends.
+ * native    The model calls opencode's own read and shell; the calls wait for
+ *           approval and the stream stays open.
+ * nativeoff A shell call waits the same way; the model replies once the bridge
+ *           has rejected it.
  *
- * FAKE_OC_CALLS, when set, names a file that gets one line per interrupt/delete
- * request, so a test can see how the bridge released the session.
+ * FAKE_OC_CALLS, when set, names a file that gets one line per permission
+ * reply, interrupt and delete request, so a test can see what the bridge did.
  */
 
 import { appendFileSync } from "node:fs";
@@ -57,6 +61,7 @@ if (args[0] === "serve") {
   // smoke test asserts this extension keeps both tools advertised.
   const fixturesFile = process.env.FAKE_OC_FIXTURES;
   let sessionBody: unknown;
+  let openStream: ReadableStreamDefaultController<Uint8Array> | undefined;
 
   function sseEvent(type: string, data: unknown): string {
     return `data: ${JSON.stringify({ id: "evt", type, data })}\n\n`;
@@ -70,6 +75,12 @@ if (args[0] === "serve") {
   const retry = (type: string, message: string, waitMs: number) =>
     own("session.retry.scheduled", { assistantMessageID: ASST_MSG_ID, attempt: 2, at: Date.now() + waitMs, error: { type, message } });
   const succeeded = () => own("session.execution.succeeded");
+  const nativeCall = (id: string, name: string, input: Record<string, unknown>) => [
+    own("session.tool.input.started", { assistantMessageID: ASST_MSG_ID, id, name }),
+    own("session.tool.called", { assistantMessageID: ASST_MSG_ID, id, input, executed: false }),
+  ];
+  const asked = (request: string, action: string, call: string) =>
+    own("permission.asked", { id: request, action, resources: ["*"], source: { type: "tool", messageID: ASST_MSG_ID, id: call } });
 
   function buildSseBody(): string {
     const mode = process.env.FAKE_OC_MODE ?? "prose";
@@ -107,6 +118,26 @@ if (args[0] === "serve") {
 
     if (mode === "cutoff") return connected + text("delta", "half a rep");
 
+    if (mode === "native") {
+      return connected + [
+        ...nativeCall("call-1", "read", { path: `${process.cwd()}/src/a.ts`, offset: 5 }),
+        asked("per-1", "read", "call-1"),
+        ...nativeCall("call-2", "read", { path: "/etc/hostname" }),
+        asked("per-2", "external_directory", "call-2"),
+        ...nativeCall("call-3", "shell", { command: "ls", workdir: "/tmp/it's", timeout: 1500 }),
+        own("session.step.streamed", { assistantMessageID: ASST_MSG_ID }),
+        asked("per-3", "external_directory", "call-3"),
+      ].join("");
+    }
+
+    if (mode === "nativeoff") {
+      return connected + [
+        ...nativeCall("call-1", "shell", { command: "ls" }),
+        own("session.step.streamed", { assistantMessageID: ASST_MSG_ID }),
+        asked("per-1", "shell", "call-1"),
+      ].join("");
+    }
+
     if (mode === "toolcall") {
       return connected + [
         text("delta", '<omp_tool_call>{"name":"bash","arguments":{"command":"echo hi"}}</omp_tool_call>'),
@@ -142,20 +173,32 @@ if (args[0] === "serve") {
       if (req.method === "GET" && path === "/api/event") {
         const body = buildSseBody();
         const headers = { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };
-        if (process.env.FAKE_OC_MODE !== "retry" && process.env.FAKE_OC_MODE !== "longwait") {
+        if (!["retry", "longwait", "native", "nativeoff"].includes(process.env.FAKE_OC_MODE ?? "")) {
           return new Response(body, { headers });
         }
-        // Like opencode, keep the stream open while the session waits to retry.
-        const open = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(body)); } });
+        // Like opencode, keep the stream open while the session waits to retry or goes on working.
+        const open = new ReadableStream<Uint8Array>({
+          start(controller) {
+            openStream = controller;
+            controller.enqueue(new TextEncoder().encode(body));
+          },
+        });
         return new Response(open, { headers });
       }
       if (req.method === "POST" && path === `/api/session/${SESSION_ID}/prompt`) {
         const prompt = await req.json().catch(() => undefined);
         if (fixturesFile) {
           const agentFile = await Bun.file(".opencode/agents/omp-model.md").text().catch(() => "");
-          await Bun.write(fixturesFile, JSON.stringify({ session: sessionBody, prompt, agentFile }));
+          const config = await Bun.file(".opencode/opencode.json").json().catch(() => undefined);
+          await Bun.write(fixturesFile, JSON.stringify({ session: sessionBody, prompt, agentFile, config }));
         }
         return Response.json({ data: { id: "msg-1" } });
+      }
+      if (req.method === "POST" && path.startsWith(`/api/session/${SESSION_ID}/permission/`) && path.endsWith("/reply")) {
+        const { decision, message } = (await req.json()) as { decision?: string; message?: string };
+        record(`${path.split("/").at(-2)} ${decision} ${message}`);
+        openStream?.enqueue(new TextEncoder().encode(text("ended", "No shell here.", 1) + succeeded()));
+        return new Response(null, { status: 204 });
       }
       if (req.method === "POST" && path === `/api/session/${SESSION_ID}/interrupt`) { record("interrupt"); return Response.json({}); }
       if (req.method === "DELETE" && path === `/api/session/${SESSION_ID}`) { record("delete"); return new Response(null, { status: 204 }); }
