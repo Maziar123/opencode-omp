@@ -26,6 +26,8 @@
  *           approval and the stream stays open.
  * nativeoff A shell call waits the same way; the model replies once the bridge
  *           has rejected it.
+ * noserve   The server exits at once. So does every mode when the bridge names
+ *           a port instead of 0, as if that port were in use.
  *
  * FAKE_OC_CALLS, when set, names a file that gets one line per permission
  * reply, interrupt and delete request, so a test can see what the bridge did.
@@ -46,6 +48,11 @@ if (args[0] === "models") {
 if (args[0] === "serve") {
   const portArg = args.find((a) => a.startsWith("--port=")) ?? "--port=49000";
   const port = parseInt(portArg.slice("--port=".length), 10);
+
+  if (port !== 0 || process.env.FAKE_OC_MODE === "noserve") {
+    console.error(`Error: Failed to start server. Is port ${port} in use?`);
+    process.exit(1);
+  }
 
   const SESSION_ID = "test-session";
   const ASST_MSG_ID = "asst-msg-1";
@@ -160,7 +167,7 @@ if (args[0] === "serve") {
     if (process.env.FAKE_OC_CALLS) appendFileSync(process.env.FAKE_OC_CALLS, `${call}\n`);
   }
 
-  Bun.serve({
+  const server = Bun.serve({
     port,
     idleTimeout: 0,
     async fetch(req) {
@@ -206,5 +213,5 @@ if (args[0] === "serve") {
     },
   });
 
-  console.log(`server listening on http://127.0.0.1:${port}`);
+  console.log(`server listening on http://127.0.0.1:${server.port}`);
 }

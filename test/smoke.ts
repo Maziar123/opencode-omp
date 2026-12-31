@@ -3,7 +3,7 @@
  * Run with: bun test/smoke.ts
  *
  * Uses a fake opencode 2.x HTTP server so no real model call is made.
- * Covers ten invariants:
+ * Covers eleven invariants:
  *
  *  1. prose     — other sessions ignored; the final text completes the deltas.
  *  2. toolcall  — gating sees '<', buffered, tool emitted, no text events.
@@ -25,6 +25,8 @@
  *                 the session is interrupted while they wait for approval.
  * 10. nativeoff — without the matching OMP tool the call is rejected and the
  *                 model's own reply stands.
+ * 11. noserve   — a server that exits at once ends the turn with its own error,
+ *                 not the start timeout.
  *
  * Between cases the singleton server is killed via the captured
  * `session_shutdown` handler so each case spawns a fresh child inheriting
@@ -359,12 +361,14 @@ delete process.env.FAKE_OC_CALLS;
 await rm(callsDir, { recursive: true, force: true });
 
 // ---------------------------------------------------------------------------
-// Paths 6 and 7: a retry an hour away, and an event stream cut mid-reply
+// Paths 7, 8 and 11: a retry an hour away, an event stream cut mid-reply, and
+// a server that does not start
 // ---------------------------------------------------------------------------
 
 for (const [mode, expected] of [
   ["longwait", "opencode: Rate limit exceeded"],
   ["cutoff", "opencode: the event stream ended before the turn did"],
+  ["noserve", "opencode serve exited with code 1 before it was ready: Error: Failed to start server. Is port 0 in use?"],
 ] as const) {
   await eventHandlers.get("session_shutdown")?.();
   process.env.FAKE_OC_MODE = mode;
