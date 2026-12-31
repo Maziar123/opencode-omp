@@ -3,7 +3,7 @@
  * Run with: bun test/smoke.ts
  *
  * Uses a fake opencode 2.x HTTP server so no real model call is made.
- * Covers eight invariants:
+ * Covers ten invariants:
  *
  *  1. prose     — other sessions ignored; the final text completes the deltas.
  *  2. toolcall  — gating sees '<', buffered, tool emitted, no text events.
@@ -11,9 +11,9 @@
  *                 text_start/text_delta/text_end events appear and no text
  *                 block containing preamble/XML leaks into done.message.content;
  *                 reasoning goes through thinking_*; done(toolUse).
- *  4. gate      — the session uses the bridge agent, which denies everything
- *                 but keeps shell/read advertised (anomalyco/opencode#49723:
- *                 the Zen free tier rejects a request whose tools array lacks
+ *  4. gate      — the session uses the bridge agent, which runs no tool but
+ *                 keeps shell/read advertised (anomalyco/opencode#49723: the
+ *                 Zen free tier rejects a request whose tools array lacks
  *                 them).
  *  5. error     — a failed execution ends the turn with opencode's message,
  *                 not an empty done(stop).
@@ -21,6 +21,10 @@
  *                 and interrupts the session; a plain backoff retry does not.
  *  7. longwait  — a retry an hour away ends the turn.
  *  8. cutoff    — a stream that closes mid-reply is an error, not a reply.
+ *  9. native    — calls to opencode's own read and shell become OMP calls, and
+ *                 the session is interrupted while they wait for approval.
+ * 10. nativeoff — without the matching OMP tool the call is rejected and the
+ *                 model's own reply stands.
  *
  * Between cases the singleton server is killed via the captured
  * `session_shutdown` handler so each case spawns a fresh child inheriting
@@ -146,10 +150,11 @@ const contextWithTools: Context = {
 // ---------------------------------------------------------------------------
 
 {
-  const { session, prompt, agentFile } = JSON.parse(readFileSync(fixturesPath, "utf8")) as {
+  const { session, prompt, agentFile, config } = JSON.parse(readFileSync(fixturesPath, "utf8")) as {
     session: { agent?: string; model?: unknown; location?: { directory?: string } };
     prompt: { text?: string };
     agentFile: string;
+    config?: unknown;
   };
   if (session.agent !== "omp-model") throw new Error(`gate: session agent="${String(session.agent)}"`);
   if (JSON.stringify(session.model) !== '{"providerID":"opencode","id":"deepseek-v4-flash-free"}')
@@ -157,17 +162,20 @@ const contextWithTools: Context = {
   if (!session.location?.directory) throw new Error("gate: session has no location, so the agent file is not loaded");
   if (!prompt.text?.includes("USER:\nhello")) throw new Error(`gate: prompt text=${JSON.stringify(prompt.text)}`);
 
-  // Deny everything, then allow one harmless resource of shell and of read: that denies their use but keeps both
-  // tools in the request, which the Zen free tier requires.
+  // Deny everything but shell and read, which ask: that keeps both in the request, as the Zen free tier requires.
+  // The policy keeps the user's saved approvals from answering for the bridge.
   const rules = agentFile.split("\n").filter((line) => line.startsWith("  - {"));
   const expected = [
     '  - { action: "*", resource: "*", effect: deny }',
-    '  - { action: shell, resource: "true", effect: allow }',
-    '  - { action: read, resource: ".opencode/agents/omp-model.md", effect: allow }',
+    '  - { action: shell, resource: "*", effect: ask }',
+    '  - { action: read, resource: "*", effect: ask }',
+    '  - { action: external_directory, resource: "*", effect: ask }',
   ];
   if (rules.join("\n") !== expected.join("\n")) throw new Error(`gate: agent permissions changed:\n${agentFile}`);
+  if (JSON.stringify(config) !== '{"policies":[{"action":"experimental.tool.auto","resource":"*","effect":"deny"}]}')
+    throw new Error(`gate: server config=${JSON.stringify(config)}`);
 
-  console.log("✓ gate: bridge agent and model selected; shell/read advertised but denied");
+  console.log("✓ gate: bridge agent and model selected; shell/read advertised but never approved");
 }
 
 await eventHandlers.get("session_shutdown")?.();
@@ -363,6 +371,61 @@ for (const [mode, expected] of [
   const message = turnError(await drain(streamSimple(model, context), mode), mode);
   if (message !== expected) throw new Error(`${mode}: errorMessage="${message}"`);
   console.log(`✓ ${mode}: error("${message}")`);
+}
+
+// ---------------------------------------------------------------------------
+// Paths 9 and 10: the model calls opencode's own tools instead of writing a marker
+// ---------------------------------------------------------------------------
+
+{
+  await eventHandlers.get("session_shutdown")?.();
+  process.env.FAKE_OC_MODE = "native";
+  const nativeCallsDir = await mkdtemp(join(tmpdir(), "opencode-omp-smoke-"));
+  process.env.FAKE_OC_CALLS = join(nativeCallsDir, "calls.txt");
+  const bash = { name: "bash", description: "Run a command", parameters: { type: "object", properties: { command: { type: "string" } } } };
+  const withBash: Context = { ...contextWithTools, tools: [...contextWithTools.tools!, bash] as Tool[] };
+
+  const events = await drain(streamSimple(model, withBash), "native");
+  const calls = events.filter((e) => e.type === "toolcall_end").map((e) => {
+    const { name, arguments: args } = e.toolCall as Record<string, unknown>;
+    return { name, args };
+  });
+  const expected = [
+    { name: "read", args: { path: "src/a.ts", offset: 5 } },
+    { name: "read", args: { path: "/etc/hostname" } },
+    { name: "bash", args: { command: "cd '/tmp/it'\\''s' && ls", timeout: 2 } },
+  ];
+  if (JSON.stringify(calls) !== JSON.stringify(expected)) throw new Error(`native: tool calls ${JSON.stringify(calls)}`);
+  const last = events.at(-1)!;
+  if (last.type !== "done" || last.reason !== "toolUse") throw new Error(`native: ended as ${JSON.stringify(last.type)} ${String(last.reason)}`);
+  if (JSON.stringify(last.message).includes("Permission denied")) throw new Error("native: opencode's denial leaked into the reply");
+
+  let released = "";
+  for (let i = 0; i < 40 && !released.includes("delete"); i++) {
+    await Bun.sleep(50);
+    released = await readFile(process.env.FAKE_OC_CALLS, "utf8").catch(() => "");
+  }
+  if (released !== "interrupt\ndelete\n") throw new Error(`native: session release calls ${JSON.stringify(released)}`);
+  delete process.env.FAKE_OC_CALLS;
+  await rm(nativeCallsDir, { recursive: true, force: true });
+  console.log("✓ native: opencode read/shell calls → toolcall_end(read, read, bash) → done(toolUse) → interrupt, delete");
+}
+
+{
+  await eventHandlers.get("session_shutdown")?.();
+  process.env.FAKE_OC_MODE = "nativeoff";
+  const nativeCallsDir = await mkdtemp(join(tmpdir(), "opencode-omp-smoke-"));
+  process.env.FAKE_OC_CALLS = join(nativeCallsDir, "calls.txt");
+  const events = await drain(streamSimple(model, contextWithTools), "nativeoff");
+  const last = events.at(-1)!;
+  if (events.some((e) => e.type === "toolcall_end")) throw new Error("nativeoff: called a tool OMP does not offer");
+  if (last.type !== "done" || last.reason !== "stop" || !JSON.stringify(last.message).includes("No shell here."))
+    throw new Error(`nativeoff: ended as ${JSON.stringify(last)}`);
+  const replies = await readFile(process.env.FAKE_OC_CALLS, "utf8");
+  if (!replies.startsWith("per-1 reject Permission denied: shell\n")) throw new Error(`nativeoff: calls ${JSON.stringify(replies)}`);
+  delete process.env.FAKE_OC_CALLS;
+  await rm(nativeCallsDir, { recursive: true, force: true });
+  console.log("✓ nativeoff: no OMP bash → call rejected → the model's reply, done(stop)");
 }
 
 // Kill server so the process exits cleanly.
