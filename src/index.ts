@@ -294,11 +294,11 @@ async function ensureServer(): Promise<OcServer> {
   if (ocServer) return ocServer;
 
   const dir = await ensureAgentDir();
-  const port = 49000 + Math.floor(Math.random() * 5000);
   const password = randomBytes(24).toString("hex");
   const { promise, resolve, reject } = Promise.withResolvers<string>();
 
-  const proc = spawn(opencodeBin(), ["serve", `--port=${port}`], {
+  // Port 0: opencode takes a free one and prints it. A port picked here could already be in use.
+  const proc = spawn(opencodeBin(), ["serve", "--port=0"], {
     cwd: dir,
     env: { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1", OPENCODE_PASSWORD: password },
     stdio: ["ignore", "pipe", "pipe"],
@@ -314,8 +314,16 @@ async function ensureServer(): Promise<OcServer> {
     const match = chunk.match(/on\s+(https?:\/\/[^\s]+)/);
     if (match) { clearTimeout(timer); resolve(match[1]); }
   });
+  let stderr = "";
+  proc.stderr!.setEncoding("utf8");
+  proc.stderr!.on("data", (chunk: string) => { if (stderr.length < 500) stderr += chunk; });
   proc.on("error", (err) => { clearTimeout(timer); reject(err); });
   proc.on("exit", () => { ocServer = undefined; });
+  // `close` comes after the last stderr chunk. Once the server is up, rejecting has no effect.
+  proc.on("close", (code) => {
+    clearTimeout(timer);
+    reject(new Error(`opencode serve exited with code ${code} before it was ready: ${stderr.trim().slice(0, 500)}`));
+  });
 
   const url = await promise;
   const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
